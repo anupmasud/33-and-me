@@ -19,7 +19,7 @@
 
   // Shown in the footer so you can tell which build you're running. Bump this
   // (and the SW cache in sw.js) on each deploy.
-  const APP_VERSION = "46";
+  const APP_VERSION = "47";
 
   // Columns the app guarantees exist on the collection tab.
   const APP_COLUMNS = ["City", "Country", "Format", "Condition", "Listen Count", "Last Listened", "Rating", "Notes"];
@@ -98,15 +98,15 @@
     { key: "label", label: "Label", req: false, mode: "record" },
     { key: "yearReleased", label: "Year Released", req: false, mode: "record" },
     { key: "genre", label: "Genre", req: false, mode: "both" },
-    { key: "format", label: "Format", req: true, mode: "record" },
+    { key: "format", label: "Format", req: false, mode: "record" },
     { key: "condition", label: "Condition", req: false, mode: "record" },
     { key: "location", label: "Where bought", req: true, mode: "record" },
     { key: "city", label: "City", req: false, mode: "record" },
     { key: "country", label: "Country", req: false, mode: "record" },
     { key: "price", label: "Amount Paid", req: true, mode: "record" },
-    { key: "currency", label: "Paid In", req: false, mode: "record" },
+    { key: "currency", label: "Paid In", req: true, mode: "record" },
     { key: "year", label: "Year Bought", req: false, mode: "record" },
-    { key: "date", label: "Date bought", req: false, mode: "record" },
+    { key: "date", label: "Date bought", req: true, mode: "record" },
     { key: "notes", label: "Notes", req: false, mode: "both" },
   ];
   const DATE_FORMATS = ["yyyy-mm-dd", "dd/mm/yyyy", "mm/dd/yyyy", "d mmm yyyy"];
@@ -158,6 +158,7 @@
   const state = {
     token: null,
     tokenExp: 0,
+    refreshToken: null,     // native (iOS) sign-in only
     headers: [],            // collection header row
     col: {},                // header name -> column index
     collection: [],         // {row, artist, title, genre, ...}
@@ -243,10 +244,123 @@
   // ---------- auth (Google Identity Services) ----------
   let tokenClient = null;
 
+  // ---------- platform ----------
+  const CAP = window.Capacitor || null;
+  const IS_NATIVE = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
+  const capPlugin = (name) => (CAP && CAP.Plugins && CAP.Plugins[name]) || null;
+
+  // ---------- native Google sign-in (iOS) ----------
+  // Google blocks its OAuth inside embedded webviews, so on iOS we run the
+  // authorization-code + PKCE flow through the SYSTEM browser (which Google
+  // allows) and exchange the code for tokens. CapacitorHttp (enabled in
+  // capacitor.config.json) routes fetch natively, so the token endpoint call
+  // isn't blocked by CORS. The web build keeps using Google Identity Services.
+  const NATIVE_AUTH_KEY = "nativeauth33";
+  const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+  const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+  const SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
+
+  const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const sha256 = (str) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  const randomVerifier = () => { const a = new Uint8Array(32); crypto.getRandomValues(a); return b64url(a); };
+  // com.googleusercontent.apps.<id>  (the reversed iOS client ID / URL scheme)
+  const reversedScheme = () =>
+    "com.googleusercontent.apps." + (C.IOS_CLIENT_ID || "").replace(".apps.googleusercontent.com", "");
+
+  function loadNativeAuth() {
+    try {
+      const s = JSON.parse(localStorage.getItem(NATIVE_AUTH_KEY) || "null");
+      if (s) { state.token = s.access || null; state.tokenExp = s.exp || 0; state.refreshToken = s.refresh || null; }
+    } catch (_) { /* ignore */ }
+  }
+  function saveNativeAuth() {
+    try {
+      localStorage.setItem(NATIVE_AUTH_KEY, JSON.stringify(
+        { access: state.token, exp: state.tokenExp, refresh: state.refreshToken || null }));
+    } catch (_) { /* ignore */ }
+  }
+  async function tokenExchange(params) {
+    const body = Object.keys(params)
+      .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(params[k])).join("&");
+    const res = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
+    });
+    if (!res.ok) throw new Error("Token endpoint " + res.status);
+    return res.json();
+  }
+  async function nativeRefresh() {
+    if (!state.refreshToken) return false;
+    try {
+      const j = await tokenExchange({
+        client_id: C.IOS_CLIENT_ID, grant_type: "refresh_token", refresh_token: state.refreshToken,
+      });
+      if (!j.access_token) return false;
+      state.token = j.access_token;
+      state.tokenExp = Date.now() + (j.expires_in ? j.expires_in * 1000 : 3500 * 1000);
+      if (j.refresh_token) state.refreshToken = j.refresh_token;
+      saveNativeAuth();
+      return true;
+    } catch (_) { return false; }
+  }
+  async function nativeInteractiveSignIn() {
+    const App = capPlugin("App"), Browser = capPlugin("Browser");
+    if (!App || !Browser) throw new Error("Native plugins unavailable");
+    const verifier = randomVerifier();
+    const challenge = b64url(await sha256(verifier));
+    const redirectUri = reversedScheme() + ":/oauth2redirect";
+    const authUrl = GOOGLE_AUTH_URL + "?" + [
+      "client_id=" + encodeURIComponent(C.IOS_CLIENT_ID),
+      "redirect_uri=" + encodeURIComponent(redirectUri),
+      "response_type=code",
+      "scope=" + encodeURIComponent(SHEETS_SCOPE),
+      "code_challenge=" + challenge,
+      "code_challenge_method=S256",
+      "prompt=consent",
+    ].join("&");
+
+    const code = await new Promise((resolve, reject) => {
+      let handle = null;
+      const timer = setTimeout(() => { cleanup(); reject(new Error("Sign-in timed out")); }, 180000);
+      const cleanup = () => { clearTimeout(timer); try { if (handle && handle.remove) handle.remove(); } catch (_) {} };
+      const onUrl = (data) => {
+        const url = (data && data.url) || "";
+        if (url.indexOf(reversedScheme()) !== 0) return; // not our redirect
+        cleanup();
+        try { Browser.close(); } catch (_) {}
+        const err = url.match(/[?&]error=([^&]+)/);
+        if (err) return reject(new Error(decodeURIComponent(err[1])));
+        const m = url.match(/[?&]code=([^&]+)/);
+        if (m) return resolve(decodeURIComponent(m[1]));
+        reject(new Error("No code in redirect"));
+      };
+      const p = App.addListener("appUrlOpen", onUrl);
+      if (p && p.then) p.then((h) => { handle = h; }); else handle = p;
+      Browser.open({ url: authUrl }).catch((e) => { cleanup(); reject(e); });
+    });
+
+    const j = await tokenExchange({
+      client_id: C.IOS_CLIENT_ID, grant_type: "authorization_code",
+      code, code_verifier: verifier, redirect_uri: redirectUri,
+    });
+    if (!j.access_token) throw new Error("No access token");
+    state.token = j.access_token;
+    state.tokenExp = Date.now() + (j.expires_in ? j.expires_in * 1000 : 3500 * 1000);
+    if (j.refresh_token) state.refreshToken = j.refresh_token;
+    saveNativeAuth();
+    return state.token;
+  }
+  async function nativeGetToken(interactive) {
+    if (state.token && state.tokenExp > Date.now() + 60000) return state.token;
+    if (await nativeRefresh()) return state.token;
+    if (interactive) return nativeInteractiveSignIn();
+    throw new Error("No valid token");
+  }
+
   function initAuth() {
     tokenClient = google.accounts.oauth2.initTokenClient({
       client_id: C.CLIENT_ID,
-      scope: "https://www.googleapis.com/auth/spreadsheets",
+      scope: SHEETS_SCOPE,
       callback: () => {},
     });
     // restore session token if still valid
@@ -259,6 +373,7 @@
   }
 
   function getToken(interactive) {
+    if (IS_NATIVE) return nativeGetToken(interactive);
     return new Promise((resolve, reject) => {
       if (state.token && state.tokenExp > Date.now() + 60000) return resolve(state.token);
       if (!tokenClient) return reject(new Error("Auth not ready"));
@@ -276,6 +391,12 @@
   }
 
   function signOut() {
+    if (IS_NATIVE) {
+      state.token = null; state.tokenExp = 0; state.refreshToken = null;
+      try { localStorage.removeItem(NATIVE_AUTH_KEY); } catch (_) {}
+      showSignin();
+      return;
+    }
     if (state.token) { try { google.accounts.oauth2.revoke(state.token); } catch (_) {} }
     state.token = null; state.tokenExp = 0;
     sessionStorage.removeItem("t33");
@@ -1884,6 +2005,10 @@
     const countries = [...new Set([...COUNTRY_VALUES, ...state.collection.map((i) => i.country)].filter(Boolean))].sort();
     $("#country-list").innerHTML = countries.map((c) => `<option value="${esc(c)}">`).join("");
     checkDup();
+    // "Identify from a photo" — only when a vision proxy is configured.
+    $("#photo-btn").classList.toggle("hidden", !C.PHOTO_PROXY_URL);
+    $("#photo-status").classList.add("hidden");
+    $("#photo-status").textContent = "";
     setTimeout(() => form.artist.focus(), 60);
   }
 
@@ -2254,6 +2379,88 @@
       });
       if (filled.length) toast("Looked up: " + filled.join(", "));
     }, 800);
+  }
+
+  // ---------- add from a photo ----------
+  // Capture a cover photo as base64. Native uses the Camera plugin (camera or
+  // library); the web falls back to a file input + canvas downscale so the
+  // upload stays small and cheap.
+  async function capturePhotoBase64() {
+    const Camera = capPlugin("Camera");
+    if (IS_NATIVE && Camera) {
+      const photo = await Camera.getPhoto({
+        quality: 65, width: 1024, resultType: "base64",
+        source: "PROMPT", correctOrientation: true,
+      });
+      return { data: photo.base64String, mediaType: "image/" + (photo.format || "jpeg") };
+    }
+    return new Promise((resolve, reject) => {
+      const inp = document.createElement("input");
+      inp.type = "file"; inp.accept = "image/*"; inp.setAttribute("capture", "environment");
+      inp.onchange = () => {
+        const file = inp.files && inp.files[0];
+        if (!file) return reject(new Error("cancelled"));
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          let w = img.width, h = img.height, max = 1024;
+          if (w > max || h > max) { const s = max / Math.max(w, h); w = Math.round(w * s); h = Math.round(h * s); }
+          const c = document.createElement("canvas");
+          c.width = w; c.height = h;
+          c.getContext("2d").drawImage(img, 0, 0, w, h);
+          resolve({ data: c.toDataURL("image/jpeg", 0.7).split(",")[1], mediaType: "image/jpeg" });
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("bad image")); };
+        img.src = url;
+      };
+      inp.click();
+    });
+  }
+
+  // Snap a cover → identify the album via the proxy → fill artist/album/year/
+  // label, then reuse the online lookup to fill genre. You add the purchase
+  // details (cost, currency, date, where) and save. Nothing is overwritten.
+  async function identifyFromPhoto() {
+    if (!C.PHOTO_PROXY_URL) { toast("Photo identify isn't set up yet"); return; }
+    const f = $("#add-form"), status = $("#photo-status");
+    const setStatus = (msg) => { status.textContent = msg || ""; status.classList.toggle("hidden", !msg); };
+    let shot;
+    try { shot = await capturePhotoBase64(); } catch (_) { return; } // cancelled
+    if (!shot || !shot.data) return;
+    setBusy(true); setStatus("Identifying…");
+    try {
+      const res = await fetch(C.PHOTO_PROXY_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: shot.data, mediaType: shot.mediaType }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.artist || !j.album) {
+        setStatus("Couldn't identify that cover — type the artist & album and the rest will fill in.");
+        return;
+      }
+      const wish = state.addMode === "wish";
+      const canFill = (k) => wish ? onWish(k) : !hiddenOf(k);
+      if (f.artist && !f.artist.value.trim()) f.artist.value = j.artist;
+      if (f.title && !f.title.value.trim()) f.title.value = j.album;
+      if (j.year && f.yearReleased && canFill("yearReleased") && !f.yearReleased.value.trim()) f.yearReleased.value = j.year;
+      if (j.label && f.label && canFill("label") && !f.label.value.trim()) f.label.value = j.label;
+      autoGenre();
+      // Enrich any still-blank genre/year/label from MusicBrainz/iTunes.
+      const need = {};
+      ["genre", "yearReleased", "label"].forEach((k) => { if (f[k] && !f[k].value.trim() && canFill(k)) need[k] = true; });
+      if (Object.keys(need).length) {
+        const enr = await lookupAlbum(j.artist, j.album, need).catch(() => ({}));
+        Object.keys(need).forEach((k) => { if (enr[k] && f[k] && !f[k].value.trim()) f[k].value = enr[k]; });
+      }
+      checkDup();
+      const lowNote = j.confidence === "low" ? " (not fully sure — check it)" : "";
+      setStatus(`Filled: ${j.artist} — ${j.album}${lowNote}. Now add cost, currency, date & where, then save.`);
+      if (!wish && f.price) f.price.focus();
+    } catch (_) {
+      setStatus("Photo identify failed — check your connection and try again.");
+    } finally { setBusy(false); }
   }
 
   // If the artist (or artist+album) already exists in the collection, borrow its
@@ -2695,6 +2902,7 @@
       }));
     // Genre: try your own collection first (instant), then look it up online.
     const onIdent = () => { checkDup(); autoGenre(); scheduleGenreLookup(); };
+    $("#photo-btn").addEventListener("click", identifyFromPhoto);
     $("#add-form").artist.addEventListener("input", onIdent);
     $("#add-form").title.addEventListener("input", onIdent);
     $("#add-form").price.addEventListener("input", updateCost);
@@ -2777,6 +2985,11 @@
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }
     const tryInit = () => {
+      if (IS_NATIVE) { // iOS app: no Google Identity Services, use native sign-in
+        loadNativeAuth();
+        if (state.token && state.tokenExp > Date.now()) showApp(); else showSignin();
+        return;
+      }
       if (window.google && google.accounts) {
         initAuth();
         if (state.token && state.tokenExp > Date.now()) showApp(); else showSignin();

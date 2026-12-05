@@ -74,6 +74,11 @@ button { font-family: inherit; }
 .btn-primary { background: var(--gold); border-color: var(--gold); color: var(--wax); }
 .btn-danger { background: transparent; border-color: var(--danger); color: var(--danger); }
 .btn:active { transform: translateY(1px); }
+.photo-btn {
+  width: 100%; margin-bottom: 12px;
+  background: transparent; border: 1px dashed var(--gold); color: var(--gold);
+}
+.photo-btn:hover { background: rgba(210,102,46,0.08); }
 .icon-btn {
   background: none; border: none; color: var(--sleeve-dim);
   font-size: 22px; cursor: pointer; padding: 6px 10px;

@@ -1,0 +1,11 @@
+name = "me33-vision"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# The Anthropic API key is NOT stored here. Set it as a secret:
+#   cd proxy && npx wrangler secret put ANTHROPIC_API_KEY
+#
+# To use a cheaper model for identification (≈40x cheaper, still good for this),
+# uncomment:
+# [vars]
+# MODEL = "claude-haiku-5-5"
