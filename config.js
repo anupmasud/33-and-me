@@ -15,7 +15,7 @@ window.CONFIG = {
   IOS_CLIENT_ID: "439826223009-kevlvgrlo6kn8khtr6qm5spudejiobov.apps.googleusercontent.com",
   // "Add from photo": URL of your deployed vision proxy (see proxy/README.md).
   // Leave "" to hide the camera button until the proxy is set up.
-  PHOTO_PROXY_URL: "",
+  PHOTO_PROXY_URL: "https://me33-vision.anupma.workers.dev",
   // Test/duplicate sheet — the original stays untouched until the app is final.
   SPREADSHEET_ID: "1Wi9CkkJCQWZmTVzscd3w5l2Hateo4O_kIpVWn0s59EE",
   COLLECTION_SHEET: "",

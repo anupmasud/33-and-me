@@ -19,7 +19,7 @@
 
   // Shown in the footer so you can tell which build you're running. Bump this
   // (and the SW cache in sw.js) on each deploy.
-  const APP_VERSION = "47";
+  const APP_VERSION = "48";
 
   // Columns the app guarantees exist on the collection tab.
   const APP_COLUMNS = ["City", "Country", "Format", "Condition", "Listen Count", "Last Listened", "Rating", "Notes"];
@@ -2432,7 +2432,13 @@
     try {
       const res = await fetch(C.PHOTO_PROXY_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // Browsers ignore a forbidden User-Agent header (and send their own, which
+        // is fine); native (CapacitorHttp) honours it, keeping Cloudflare's edge
+        // protection from 403-ing the request as a non-browser client.
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        },
         body: JSON.stringify({ image: shot.data, mediaType: shot.mediaType }),
       });
       const j = await res.json().catch(() => ({}));
